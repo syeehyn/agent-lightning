@@ -70,6 +70,8 @@ class AgentLightningTrainer(RayPPOTrainer):
             test_batch.non_tensor_batch,
             self.async_rollout_manager.server_addresses,
             is_train=False,
+            max_inflight_tasks=self.config.agentlightning.get("max_concurrency", None),
+            poll_interval_seconds=self.config.agentlightning.get("poll_interval_seconds", None),
         )
         self.agent_mode_daemon.run_until_all_finished()
         test_metrics = self.agent_mode_daemon.get_test_metrics()
@@ -92,7 +94,10 @@ class AgentLightningTrainer(RayPPOTrainer):
             with _timer("gen", timing_raw):
                 self.async_rollout_manager.wake_up()
                 self.agent_mode_daemon.set_up_data_and_server(
-                    gen_batch.non_tensor_batch, self.async_rollout_manager.server_addresses
+                    gen_batch.non_tensor_batch,
+                    self.async_rollout_manager.server_addresses,
+                    max_inflight_tasks=self.config.agentlightning.get("max_concurrency", None),
+                    poll_interval_seconds=self.config.agentlightning.get("poll_interval_seconds", None),
                 )
                 self.agent_mode_daemon.run_until_all_finished()
                 batch, agent_metrics = self.agent_mode_daemon.get_train_data_batch(

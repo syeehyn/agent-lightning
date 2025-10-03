@@ -272,15 +272,98 @@ class AgentRunner(ParallelWorkerBase):
         return True
 
     async def iter_async(self) -> int:
-        """Executes the asynchronous polling and rollout loop."""
+        """Executes the asynchronous polling and rollout loop with lightweight prefetching.
+
+        This pipelines the next task poll while running the current rollout to
+        overlap network latency with compute, without increasing in-flight rollouts.
+        """
         num_tasks_processed = 0
         logger.info(f"{self._log_prefix()} Started async rollouts (max: {self.max_tasks or 'unlimited'}).")
 
-        while self.max_tasks is None or num_tasks_processed < self.max_tasks:
-            if await self.run_async():
-                num_tasks_processed += 1
+        # Maintain a single-task prefetch future to reduce idle time between rollouts
+        next_task_future: Optional[asyncio.Task] = None
 
-            if num_tasks_processed % 10 == 0 or num_tasks_processed == 1:
-                logger.info(f"{self._log_prefix()} Progress: {num_tasks_processed}/{self.max_tasks or 'unlimited'}")
+        try:
+            while self.max_tasks is None or num_tasks_processed < self.max_tasks:
+                # Ensure we have a prefetch in flight
+                if next_task_future is None:
+                    next_task_future = asyncio.create_task(self.client.poll_next_task_async())
+
+                # Await the prefetched task
+                task = await next_task_future
+                next_task_future = None
+                if task is None:  # defensive, current client never returns None
+                    logger.info(f"{self._log_prefix()} Poll returned no task. Exiting.")
+                    break
+
+                # Start prefetching the next task as early as possible
+                next_task_future = asyncio.create_task(self.client.poll_next_task_async())
+
+                rollout_id = task.rollout_id
+
+                # Resolve resources (client caches by id)
+                resources_id = task.resources_id
+                resources_update = None
+                if resources_id:
+                    resources_update = await self.client.get_resources_by_id_async(resources_id)
+                else:
+                    logger.debug(f"{self._log_prefix(rollout_id)} No 'resources_id'. Fetching latest resources.")
+                    resources_update = await self.client.get_latest_resources_async()
+                if not resources_update:
+                    logger.error(f"{self._log_prefix(rollout_id)} Failed to fetch resources. Skipping.")
+                    continue
+
+                rollout_obj = Rollout(rollout_id=task.rollout_id, task=task)  # Default empty rollout
+
+                try:
+                    try:
+                        self.agent.on_rollout_start(task, self, self.tracer)
+                    except Exception:
+                        logger.exception(f"{self._log_prefix(rollout_id)} Exception during on_rollout_start hook.")
+
+                    with self.tracer.trace_context(name=f"rollout_{rollout_id}"):
+                        start_time = time.time()
+                        rollout_method = (
+                            self.agent.training_rollout_async if task.mode == "train" else self.agent.validation_rollout_async
+                        )
+                        # Pass the task input, not the whole task object
+                        if is_v0_1_rollout_api(rollout_method):
+                            result = cast(
+                                RolloutRawResult,
+                                await rollout_method(
+                                    task.input, rollout_id=rollout_obj.rollout_id, resources=resources_update.resources  # type: ignore
+                                ),
+                            )  # type: ignore
+                        else:
+                            result = await rollout_method(
+                                task.input, resources=resources_update.resources, rollout=rollout_obj
+                            )
+                        rollout_obj = self._to_rollout_object(result, task.rollout_id)
+                        end_time = time.time()
+                        logger.info(
+                            f"{self._log_prefix(rollout_id)} Completed in "
+                            f"{end_time - start_time:.2f}s. Triplet length: "
+                            f"{len(rollout_obj.triplets) if rollout_obj.triplets is not None else 'N/A'}. "
+                            f"Reward: {rollout_obj.final_reward}"
+                        )
+                except Exception:
+                    logger.exception(f"{self._log_prefix(rollout_id)} Exception during rollout.")
+                finally:
+                    try:
+                        self.agent.on_rollout_end(task, rollout_obj, self, self.tracer)
+                    except Exception:
+                        logger.exception(f"{self._log_prefix(rollout_id)} Exception during on_rollout_end hook.")
+                    await self.client.post_rollout_async(rollout_obj)
+
+                num_tasks_processed += 1
+                if num_tasks_processed % 10 == 0 or num_tasks_processed == 1:
+                    logger.info(
+                        f"{self._log_prefix()} Progress: {num_tasks_processed}/{self.max_tasks or 'unlimited'}"
+                    )
+        finally:
+            # Avoid leaking background pollers
+            if next_task_future is not None and not next_task_future.done():
+                next_task_future.cancel()
+
         logger.info(f"{self._log_prefix()} Finished async rollouts. Processed {num_tasks_processed} tasks.")
         return num_tasks_processed

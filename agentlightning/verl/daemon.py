@@ -157,6 +157,23 @@ class AgentModeDaemon:
         self._proxy_thread: Optional[threading.Thread] = None
         self.is_train = True
 
+        # Streaming scheduler state (bounded-concurrency enqueue)
+        self._data_keys: List[str] = []
+        self._data_source: Optional[Dict[str, Any]] = None
+        self._num_samples: int = 0
+        self._rollouts_per_sample_planned: int = 1
+        self._planned_total_tasks: int = 0
+        self._sample_data_ids: List[str] = []
+        self._enqueued_count: int = 0
+        self._inflight_count: int = 0
+        self._next_sample_index: int = 0
+        self._current_repeat_index: int = 0
+        self._resources_id: Optional[str] = None
+        # Default in-flight concurrency is conservative to avoid memory spikes
+        self._max_inflight_tasks: Optional[int] = mini_batch_size if mini_batch_size > 0 else None
+        # Adaptive polling base interval when waiting for completions
+        self._poll_interval_seconds: float = 0.2
+
     def _start_proxy_server(self):
         """
         Initializes and runs a Flask-based proxy server in a separate thread.
@@ -267,52 +284,119 @@ class AgentModeDaemon:
 
         self._start_proxy_server()
 
-    async def _async_set_up(self, data: Dict[str, Any], server_addresses: List[str], is_train: bool = True):
-        """Async helper to set up data and resources on the server."""
+    async def _async_set_up(
+        self,
+        data: Dict[str, Any],
+        server_addresses: List[str],
+        is_train: bool = True,
+        *,
+        max_inflight_tasks: Optional[int] = None,
+        poll_interval_seconds: Optional[float] = None,
+    ):
+        """Async helper to set up data and resources on the server.
+
+        Prepares a streaming scheduler and avoids enqueuing all tasks upfront.
+        Tasks will be enqueued up to a concurrency cap and replenished as
+        completions arrive in the run loop.
+        """
         self.clear_data_and_server()
         self.backend_llm_server_addresses = server_addresses
         self.is_train = is_train
 
-        # 1. Update resources on the server for clients to use
+        # 1) Update resources on the server for clients to use
         llm_resource = LLM(
             endpoint=f"http://127.0.0.1:{self.proxy_port}/v1",
             model=self.train_information.get("model", "default-model"),
             sampling_parameters={"temperature": self.train_information.get("temperature", 0.7 if is_train else 0.0)},
         )
         resources: NamedResources = {"main_llm": llm_resource}
-        resources_id = await self.server.update_resources(resources)
+        self._resources_id = await self.server.update_resources(resources)
 
-        # 2. Queue tasks for agents to process
-        keys = list(data.keys())
-        num_samples = len(data[keys[0]])
-        rollouts_per_sample = self.train_rollout_n if is_train else 1
+        # 2) Prepare streaming enqueue state (do not enqueue everything upfront)
+        self._data_source = data
+        self._data_keys = list(data.keys())
+        self._num_samples = len(data[self._data_keys[0]]) if self._data_keys else 0
+        self._rollouts_per_sample_planned = self.train_rollout_n if is_train else 1
+        self._planned_total_tasks = self._num_samples * self._rollouts_per_sample_planned
+        # Pre-generate stable data_id per sample for grouping (e.g., GRPO uid alignment)
+        self._sample_data_ids = [str(uuid.uuid4()) for _ in range(self._num_samples)]
+        # Expose planned total count to downstream checks and metrics
+        self._total_tasks_queued = self._planned_total_tasks
 
-        for i in range(num_samples):
-            data_id = str(uuid.uuid4())
-            original_sample = {key: data[key][i] for key in keys}
+        # Reset runtime counters for streaming
+        self._enqueued_count = 0
+        self._inflight_count = 0
+        self._next_sample_index = 0
+        self._current_repeat_index = 0
+
+        # Configure concurrency and polling
+        if max_inflight_tasks is not None and max_inflight_tasks > 0:
+            self._max_inflight_tasks = max_inflight_tasks
+        if poll_interval_seconds is not None and poll_interval_seconds > 0:
+            self._poll_interval_seconds = poll_interval_seconds
+
+    async def _enqueue_up_to_limit(self):
+        """Enqueue tasks up to the configured in-flight concurrency limit."""
+        if self._data_source is None or self._resources_id is None:
+            return
+
+        while True:
+            if self._enqueued_count >= self._planned_total_tasks:
+                break
+            if self._max_inflight_tasks is not None and self._inflight_count >= self._max_inflight_tasks:
+                break
+
+            i = self._next_sample_index
+            if i >= self._num_samples:
+                break
+
+            data_id = self._sample_data_ids[i]
+            original_sample = {key: self._data_source[key][i] for key in self._data_keys}
+            # ensure stable per-sample data_id across repeats
             original_sample["data_id"] = data_id
 
-            # For training, each sample is rolled out multiple times
-            for _ in range(rollouts_per_sample):
-                task_metadata = {"data_id": data_id, "is_train": is_train}
+            task_metadata = {"data_id": data_id, "is_train": self.is_train}
+            rollout_id = await self.server.queue_task(
+                sample=_to_native(original_sample),
+                mode="train" if self.is_train else "val",
+                resources_id=self._resources_id,
+                metadata=task_metadata,
+            )
 
-                # Data ID is different from Rollout ID, as one data can have multiple rollouts.
-                rollout_id = await self.server.queue_task(
-                    sample=_to_native(original_sample),
-                    mode="train" if is_train else "val",
-                    resources_id=resources_id,
-                    metadata=task_metadata,
-                )
-                # Store original sample data to reconstruct batch information later
-                self._task_id_to_original_sample[rollout_id] = original_sample
-                self._total_tasks_queued += 1
+            self._task_id_to_original_sample[rollout_id] = original_sample
+            self._enqueued_count += 1
+            self._inflight_count += 1
 
-    def set_up_data_and_server(self, data: Dict[str, Any], server_addresses: List[str], is_train: bool = True):
-        """Synchronous wrapper for setting up data and server resources."""
+            # Move to next repeat/sample
+            self._current_repeat_index += 1
+            if self._current_repeat_index >= self._rollouts_per_sample_planned:
+                self._current_repeat_index = 0
+                self._next_sample_index += 1
+
+    def set_up_data_and_server(
+        self,
+        data: Dict[str, Any],
+        server_addresses: List[str],
+        is_train: bool = True,
+        *,
+        max_inflight_tasks: Optional[int] = None,
+        poll_interval_seconds: Optional[float] = None,
+    ):
+        """Synchronous wrapper for setting up data and server resources.
+
+        Supports optional bounded concurrency via `max_inflight_tasks` and
+        configurable polling interval.
+        """
         if not self.server.loop or not self.server.startup_event.is_set():
             raise RuntimeError("Server is not running or ready.")
 
-        coro = self._async_set_up(data, server_addresses, is_train)
+        coro = self._async_set_up(
+            data,
+            server_addresses,
+            is_train,
+            max_inflight_tasks=max_inflight_tasks,
+            poll_interval_seconds=poll_interval_seconds,
+        )
         future = asyncio.run_coroutine_threadsafe(coro, self.server.loop)
         try:
             future.result(timeout=60)  # Wait for completion with a timeout
@@ -335,18 +419,43 @@ class AgentModeDaemon:
             print(f"Warning: Rollout {rollout.rollout_id} contains empty prompt: {rollout.triplets}")
 
     async def _async_run_until_finished(self, verbose: bool = True):
-        """Async helper to wait for all tasks to complete."""
+        """Async helper to stream-enqueue tasks and wait for all to complete."""
+        # Prime the queue to keep workers busy
+        await self._enqueue_up_to_limit()
+
+        backoff = self._poll_interval_seconds
+        max_backoff = max(2.0, self._poll_interval_seconds)
+
         while len(self._completed_rollouts) < self._total_tasks_queued:
+            progress_made = False
+
+            # Retrieve any completed rollouts
             completed_batch = await self.server.retrieve_completed_rollouts()
-            for rollout in completed_batch:
-                self._validate_data(rollout)
-                if rollout.rollout_id not in self._task_id_to_original_sample:
-                    print(f"Warning: Received unknown rollout ID {rollout.rollout_id}, skipping.")
-                else:
+            if completed_batch:
+                progress_made = True
+                self._inflight_count = max(0, self._inflight_count - len(completed_batch))
+                for rollout in completed_batch:
+                    self._validate_data(rollout)
+                    if rollout.rollout_id not in self._task_id_to_original_sample:
+                        print(f"Warning: Received unknown rollout ID {rollout.rollout_id}, skipping.")
+                        continue
                     self._completed_rollouts[rollout.rollout_id] = rollout
+
+            # Top up the queue based on available capacity
+            await self._enqueue_up_to_limit()
+
             if verbose:
-                print(f"Completed {len(self._completed_rollouts)}/{self._total_tasks_queued} tasks...")
-            await asyncio.sleep(5)
+                print(
+                    f"Completed {len(self._completed_rollouts)}/{self._total_tasks_queued} tasks (inflight={self._inflight_count}, enq={self._enqueued_count})."
+                )
+
+            # Adjust polling cadence
+            if progress_made:
+                backoff = self._poll_interval_seconds
+            else:
+                backoff = min(max_backoff, backoff * 1.5)
+            await asyncio.sleep(backoff)
+
         print("All tasks finished.")
 
     def run_until_all_finished(self, verbose: bool = True):
@@ -552,6 +661,18 @@ class AgentModeDaemon:
         self._completed_rollouts.clear()
         self._task_id_to_original_sample.clear()
         self._total_tasks_queued = 0
+        # Reset streaming scheduler state to avoid memory bloat across runs
+        self._data_keys = []
+        self._data_source = None
+        self._num_samples = 0
+        self._rollouts_per_sample_planned = 1
+        self._planned_total_tasks = 0
+        self._sample_data_ids = []
+        self._enqueued_count = 0
+        self._inflight_count = 0
+        self._next_sample_index = 0
+        self._current_repeat_index = 0
+        self._resources_id = None
         # For a true reset, the server's internal queues would also need clearing.
         # This implementation assumes that `set_up_data_and_server` is called
         # for each new run, effectively starting a fresh batch.
